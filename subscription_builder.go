@@ -94,7 +94,7 @@ func (s *SubscriptionBuilder[U]) Quantity(quantity int64, price string) (*Subscr
 
 // TrialDays gives the subscription a trial of days from now.
 func (s *SubscriptionBuilder[U]) TrialDays(ctx context.Context, days int) *SubscriptionBuilder[U] {
-	until := date.Now(ctx).AddDate(0, 0, days)
+	until := date.Now(ctx).AddDate(0, 0, days).Truncate(time.Second)
 	s.trialExpires = &until
 
 	return s
@@ -102,6 +102,7 @@ func (s *SubscriptionBuilder[U]) TrialDays(ctx context.Context, days int) *Subsc
 
 // TrialUntil gives the subscription a trial until t.
 func (s *SubscriptionBuilder[U]) TrialUntil(t time.Time) *SubscriptionBuilder[U] {
+	t = t.Truncate(time.Second)
 	s.trialExpires = &t
 
 	return s

@@ -123,7 +123,7 @@ func TestTrials(t *testing.T) {
 
 	until := client.Now().AddDate(0, 1, 0)
 	check(t, subscription.ExtendTrial(ctx, until))
-	if !subscription.TrialEndsAt.Equal(until) {
+	if subscription.TrialEndsAt.Unix() != until.Unix() {
 		t.Fatalf("the trial ends at %v", subscription.TrialEndsAt)
 	}
 	if err := subscription.ExtendTrial(ctx, client.Now().Add(-time.Hour)); err == nil {
@@ -176,7 +176,7 @@ func TestGenericTrials(t *testing.T) {
 	client, _ := newApp(t)
 	user := taylor(t, client)
 	ctx := client.Context()
-	ends := client.Now().AddDate(0, 0, 7)
+	ends := client.Now().AddDate(0, 0, 7).Truncate(time.Second)
 	check(t, model.Update(ctx, user, map[string]any{"trial_ends_at": ends}))
 	billable := cashier.For(user)
 

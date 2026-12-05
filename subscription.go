@@ -523,6 +523,8 @@ func (s *Subscription) ExtendTrial(ctx context.Context, until time.Time) error {
 	if !until.After(date.Now(ctx)) {
 		return errors.New("cashier: extending a subscription's trial requires a date in the future")
 	}
+	// Stripe keeps whole seconds, and so do some databases.
+	until = until.Truncate(time.Second)
 	_, err := s.UpdateStripeSubscription(ctx, &stripe.SubscriptionUpdateParams{
 		TrialEnd:          stripe.Int64(until.Unix()),
 		ProrationBehavior: stripe.String(s.change.proration()),
