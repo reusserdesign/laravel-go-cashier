@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/shopspring/decimal v1.5.0
 	github.com/stripe/stripe-go/v87 v87.2.0
-	go.laravel.com v0.2.0
+	go.laravel.com v0.3.0
 )
 
 require (
