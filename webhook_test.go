@@ -1,7 +1,9 @@
 package cashier_test
 
 import (
+	"bytes"
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -300,5 +302,124 @@ func TestTheCashierPathMovesTheRoutes(t *testing.T) {
 
 	if route := client.Route("cashier.webhook"); !strings.HasSuffix(route, "/billing/webhook") {
 		t.Fatalf("the webhook is at %s", route)
+	}
+}
+
+func TestMalformedWebhooksAreRefused(t *testing.T) {
+	client, _ := newApp(t, func(cfg *cashier.Config) { cfg.Webhook.Secret = "" })
+
+	client.PostBody("/stripe/webhook", "application/json", []byte(`not json`)).AssertStatus(http.StatusBadRequest)
+	client.PostBody("/stripe/webhook", "application/json", []byte(`{"type":"invoice.created"}`)).AssertStatus(http.StatusBadRequest)
+	client.PostBody("/stripe/webhook", "application/json", []byte(`{"type":"invoice.created","data":{"object":[]}}`)).AssertStatus(http.StatusBadRequest)
+	huge := append([]byte(`{"type":"invoice.created","data":{"object":{"id":"`), bytes.Repeat([]byte("x"), 1<<20)...)
+	huge = append(huge, `"}}}`...)
+	client.PostBody("/stripe/webhook", "application/json", huge).AssertStatus(http.StatusRequestEntityTooLarge)
+}
+
+func TestEveryWebhookForAnUnknownCustomerIsIgnored(t *testing.T) {
+	client, fake := newApp(t, func(cfg *cashier.Config) { cfg.PaymentNotification = true })
+	sent := notificationtest.New(client)
+
+	for _, eventType := range []string{
+		"customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted",
+		"payment_method.automatically_updated", "invoice.payment_action_required",
+	} {
+		payload := cashiertest.Event(eventType, map[string]any{"id": "obj_1", "object": "subscription", "customer": "cus_unknown", "status": "active"})
+		cashiertest.PostWebhook(t, client, payload).AssertOK().AssertSee("Webhook Handled")
+	}
+	for _, eventType := range []string{"customer.updated", "customer.deleted"} {
+		cashiertest.PostWebhook(t, client, cashiertest.Event(eventType, map[string]any{"id": "cus_unknown", "object": "customer"})).AssertOK()
+	}
+	onSession := map[string]any{"id": "in_1", "customer": "cus_unknown", "parent": map[string]any{"subscription_details": map[string]any{
+		"subscription": "sub_1", "metadata": map[string]any{"is_on_session_checkout": "1"},
+	}}}
+	cashiertest.PostWebhook(t, client, cashiertest.Event("invoice.payment_succeeded", onSession)).AssertOK()
+
+	client.AssertDatabaseCount("subscriptions", 0)
+	sent.AssertNothingSent()
+	if requests := fake.Requests("", ""); len(requests) != 0 {
+		t.Fatalf("Stripe was asked %v", requests)
+	}
+}
+
+func TestAnUpdateToASubscriptionMadeElsewhereRecordsIt(t *testing.T) {
+	client, _ := newApp(t)
+	user := customer(t, client)
+	ctx := client.Context()
+	canceledAt := client.Now().Add(-time.Hour).Truncate(time.Second)
+	object := map[string]any{
+		"id": "sub_elsewhere", "object": "subscription", "customer": *user.StripeID, "status": "canceled",
+		"metadata": map[string]any{"name": "legacy"}, "canceled_at": canceledAt.Unix(),
+	}
+
+	cashiertest.PostWebhook(t, client, cashiertest.Event("customer.subscription.updated", object)).AssertOK()
+
+	subscription := must[*cashier.Subscription](t)(cashier.For(user).Subscription(ctx, "legacy"))
+	if subscription == nil || subscription.StripeID != "sub_elsewhere" || subscription.StripeStatus != "canceled" {
+		t.Fatalf("got %+v", subscription)
+	}
+	if subscription.EndsAt == nil || !subscription.EndsAt.Equal(canceledAt) {
+		t.Fatalf("the subscription ends at %v, want %v", subscription.EndsAt, canceledAt)
+	}
+
+	// An expired incomplete subscription that was never recorded stays unrecorded.
+	expired := map[string]any{"id": "sub_expired", "object": "subscription", "customer": *user.StripeID, "status": "incomplete_expired"}
+	cashiertest.PostWebhook(t, client, cashiertest.Event("customer.subscription.updated", expired)).AssertOK()
+	client.AssertDatabaseMissing("subscriptions", map[string]any{"stripe_id": "sub_expired"})
+}
+
+func TestAnUpdateWithoutAStatusKeepsTheRecordedOne(t *testing.T) {
+	client, _ := newApp(t)
+	user, subscription := subscribed(t, client)
+	ctx := client.Context()
+	cancelAt := client.Now().AddDate(0, 0, 5).Truncate(time.Second)
+
+	object := map[string]any{"id": subscription.StripeID, "object": "subscription", "customer": *user.StripeID, "cancel_at": cancelAt.Unix()}
+	cashiertest.PostWebhook(t, client, cashiertest.Event("customer.subscription.updated", object)).AssertOK()
+
+	check(t, model.Refresh(ctx, subscription))
+	if subscription.StripeStatus != "active" || subscription.EndsAt == nil || !subscription.EndsAt.Equal(cancelAt) {
+		t.Fatalf("got %s, ending %v", subscription.StripeStatus, subscription.EndsAt)
+	}
+}
+
+func TestATrialCanceledAtThePeriodsEndEndsWithTheTrial(t *testing.T) {
+	client, fake := newApp(t)
+	user := taylor(t, client)
+	ctx := client.Context()
+	subscription := must[*cashier.Subscription](t)(cashier.For(user).NewSubscription("default", monthly).TrialDays(ctx, 7).Create(ctx, cashiertest.CardVisa))
+
+	fake.Update("subscription", subscription.StripeID, map[string]any{"cancel_at_period_end": true})
+	fake.Webhook(t, client, "customer.subscription.updated", "subscription", subscription.StripeID).AssertOK()
+
+	check(t, model.Refresh(ctx, subscription))
+	if subscription.EndsAt == nil || subscription.TrialEndsAt == nil || !subscription.EndsAt.Equal(*subscription.TrialEndsAt) {
+		t.Fatalf("the subscription ends at %v, its trial at %v", subscription.EndsAt, subscription.TrialEndsAt)
+	}
+}
+
+func TestInvoiceWebhooksOutsideACheckoutChangeNothing(t *testing.T) {
+	client, fake := newApp(t, func(cfg *cashier.Config) { cfg.PaymentNotification = true })
+	user := taylor(t, client)
+	ctx := client.Context()
+	subscription, _ := cashier.For(user).NewSubscription("default", monthly).Create(ctx, cashiertest.CardThreeDSecure)
+	sent := notificationtest.New(client)
+	before := len(fake.Requests("", ""))
+
+	// The customer is paying in Checkout, so isn't emailed.
+	onSession := map[string]any{"id": "in_1", "customer": *user.StripeID, "metadata": map[string]any{"is_on_session_checkout": true}}
+	cashiertest.PostWebhook(t, client, cashiertest.Event("invoice.payment_action_required", onSession)).AssertOK()
+	// A paid invoice that no Checkout session made, or that is no subscription's.
+	cashiertest.PostWebhook(t, client, cashiertest.Event("invoice.payment_succeeded", map[string]any{
+		"id": "in_2", "customer": *user.StripeID,
+		"parent": map[string]any{"subscription_details": map[string]any{"subscription": subscription.StripeID, "metadata": map[string]any{"is_on_session_checkout": "false"}}},
+	})).AssertOK()
+	cashiertest.PostWebhook(t, client, cashiertest.Event("invoice.payment_succeeded", map[string]any{
+		"id": "in_3", "customer": *user.StripeID, "metadata": map[string]any{"is_on_session_checkout": "true"},
+	})).AssertOK()
+
+	sent.AssertNothingSent()
+	if after := len(fake.Requests("", "")); after != before {
+		t.Fatalf("Stripe was asked %d more requests", after-before)
 	}
 }
