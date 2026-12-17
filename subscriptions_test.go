@@ -2,6 +2,7 @@ package cashier_test
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -550,4 +551,92 @@ func toInt(value any) int64 {
 	}
 
 	return n
+}
+
+func TestTheBuildersOptionsReachStripe(t *testing.T) {
+	client, fake := newApp(t)
+	user := taylor(t, client)
+	ctx := client.Context()
+	trialEnd := client.Now().AddDate(0, 0, 3).Add(500 * time.Millisecond)
+	anchor := client.Now().AddDate(0, 0, 10)
+
+	subscription := must[*cashier.Subscription](t)(cashier.For(user).NewSubscription("default", monthly).
+		TrialUntil(trialEnd).
+		AnchorBillingCycleOn(anchor).
+		WithBillingThresholds(&stripe.SubscriptionCreateBillingThresholdsParams{AmountGTE: stripe.Int64(5000)}).
+		WithMetadata(map[string]string{"source": "invite"}).
+		WithCoupon("coupon_launch").
+		WithPromotionCode("promo_friends").
+		NoProrate().
+		AllowPaymentFailures().
+		Create(ctx, cashiertest.CardVisa))
+
+	form := fake.LastRequest(t, "POST", "/v1/subscriptions").Form
+	thresholds, _ := form["billing_thresholds"].(map[string]any)
+	discounts, _ := form["discounts"].([]any)
+	if form["trial_end"] != strconv.FormatInt(trialEnd.Unix(), 10) || form["billing_cycle_anchor"] != strconv.FormatInt(anchor.Unix(), 10) || thresholds["amount_gte"] != "5000" {
+		t.Fatalf("Stripe got %v", form)
+	}
+	if len(discounts) != 2 || discounts[0].(map[string]any)["coupon"] != "coupon_launch" || discounts[1].(map[string]any)["promotion_code"] != "promo_friends" {
+		t.Fatalf("Stripe got discounts %v", discounts)
+	}
+	if form["proration_behavior"] != cashier.ProrationNone || form["payment_behavior"] != cashier.PaymentBehaviorAllowIncomplete {
+		t.Fatalf("Stripe got %v", form)
+	}
+	if metadata, _ := form["metadata"].(map[string]any); metadata["source"] != "invite" {
+		t.Fatalf("Stripe got metadata %v", metadata)
+	}
+	// The trial is kept to the second, as Stripe keeps it.
+	if !subscription.OnTrial(ctx) || !subscription.TrialEndsAt.Equal(trialEnd.Truncate(time.Second)) {
+		t.Fatalf("the trial ends at %v", subscription.TrialEndsAt)
+	}
+
+	other := createUser(t, client, "abigail@laravel.com")
+	must[*cashier.Subscription](t)(cashier.For(other).NewSubscription("default", monthly).DefaultIncomplete().Create(ctx, cashiertest.CardVisa))
+	if form := fake.LastRequest(t, "POST", "/v1/subscriptions").Form; form["payment_behavior"] != cashier.PaymentBehaviorDefaultIncomplete {
+		t.Fatalf("Stripe got %v", form)
+	}
+}
+
+func TestASwapsOptionsReachStripe(t *testing.T) {
+	client, fake := newApp(t)
+	_, subscription := subscribed(t, client)
+	ctx := client.Context()
+	path := "/v1/subscriptions/" + subscription.StripeID
+	anchor := client.Now().AddDate(0, 0, 10)
+
+	subscription.WithCoupon("coupon_upgrade").
+		AnchorBillingCycleOn(anchor).
+		WithBillingThresholds(&stripe.SubscriptionUpdateBillingThresholdsParams{AmountGTE: stripe.Int64(9000)}).
+		PendingIfPaymentFails().
+		Prorate()
+	if subscription.PaymentBehavior() != cashier.PaymentBehaviorPendingIfIncomplete || subscription.ProrateBehavior() != cashier.ProrationCreate {
+		t.Fatalf("the next change is %s, %s", subscription.PaymentBehavior(), subscription.ProrateBehavior())
+	}
+	check(t, subscription.SwapAndInvoice(ctx, yearly))
+
+	form := fake.LastRequest(t, "POST", path).Form
+	thresholds, _ := form["billing_thresholds"].(map[string]any)
+	discounts, _ := form["discounts"].([]any)
+	if len(discounts) != 1 || discounts[0].(map[string]any)["coupon"] != "coupon_upgrade" || thresholds["amount_gte"] != "9000" {
+		t.Fatalf("Stripe got %v", form)
+	}
+	if form["billing_cycle_anchor"] != strconv.FormatInt(anchor.Unix(), 10) || form["proration_behavior"] != cashier.ProrationAlwaysInvoice || form["trial_end"] != "now" {
+		t.Fatalf("Stripe got %v", form)
+	}
+	// A pending update can't also resume a canceled subscription.
+	if _, ok := form["cancel_at_period_end"]; ok || form["payment_behavior"] != cashier.PaymentBehaviorPendingIfIncomplete {
+		t.Fatalf("Stripe got %v", form)
+	}
+
+	subscription.WithPromotionCode("promo_back").SetPaymentBehavior(cashier.PaymentBehaviorErrorIfIncomplete).SetProrationBehavior(cashier.ProrationNone)
+	check(t, subscription.Swap(ctx, monthly))
+	form = fake.LastRequest(t, "POST", path).Form
+	discounts, _ = form["discounts"].([]any)
+	if len(discounts) != 1 || discounts[0].(map[string]any)["promotion_code"] != "promo_back" || form["cancel_at_period_end"] != "false" {
+		t.Fatalf("Stripe got %v", form)
+	}
+	if form["payment_behavior"] != cashier.PaymentBehaviorErrorIfIncomplete || form["proration_behavior"] != cashier.ProrationNone {
+		t.Fatalf("Stripe got %v", form)
+	}
 }
