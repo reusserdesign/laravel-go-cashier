@@ -1,8 +1,11 @@
 package cashier_test
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stripe/stripe-go/v87"
 
@@ -172,5 +175,123 @@ func TestSubscriptionsSentAnInvoice(t *testing.T) {
 	}
 	if form := fake.LastRequest(t, "POST", "/v1/subscriptions").Form; form["collection_method"] != "send_invoice" || form["days_until_due"] != "30" {
 		t.Fatalf("the subscription was created with %v", form)
+	}
+}
+
+// An invoice reads its amounts, balances, discounts and taxes the way Laravel
+// Cashier's Invoice does, from what Stripe sends.
+func TestAnInvoicesDetails(t *testing.T) {
+	client, fake := newApp(t)
+	user, subscription := subscribed(t, client)
+	ctx := client.Context()
+	invoice := must[*cashier.Invoice](t)(subscription.LatestInvoice(ctx))
+	due := time.Date(2030, 1, 31, 0, 0, 0, 0, time.UTC)
+	fake.Update("invoice", invoice.ID(), map[string]any{
+		"number": "INV-0001", "due_date": due.Unix(), "customer_tax_exempt": "reverse",
+		"total": 1100, "subtotal": 1000, "amount_due": 600, "amount_paid": 500,
+		"starting_balance": -500, "ending_balance": -200,
+		"discounts":              []any{map[string]any{"id": "di_1", "object": "discount"}},
+		"total_discount_amounts": []any{map[string]any{"amount": 150, "discount": "di_1"}, map[string]any{"amount": 50, "discount": "di_2"}},
+		"total_taxes": []any{
+			map[string]any{"amount": 210, "type": "tax_rate_details", "tax_rate_details": map[string]any{"tax_rate": map[string]any{"id": "txr_vat", "object": "tax_rate", "inclusive": true, "percentage": 21}}},
+			map[string]any{"amount": 40, "type": "tax_rate_details"},
+		},
+		"confirmation_secret": map[string]any{"client_secret": "in_secret", "type": "payment_intent"},
+	})
+	check(t, invoice.Refresh(ctx))
+
+	if invoice.Number() != "INV-0001" || !invoice.DueDate().Equal(due) || invoice.Date().IsZero() {
+		t.Fatalf("the invoice is %s, due %v", invoice.Number(), invoice.DueDate())
+	}
+	amounts := map[string]string{
+		"total": invoice.Total(), "real total": invoice.RealTotal(), "subtotal": invoice.Subtotal(),
+		"amount due": invoice.AmountDue(), "starting balance": invoice.StartingBalance(), "ending balance": invoice.EndingBalance(),
+		"applied balance": invoice.AppliedBalance(), "discount": invoice.Discount(), "tax": invoice.Tax(),
+	}
+	want := map[string]string{
+		"total": "$6.00", "real total": "$11.00", "subtotal": "$10.00", "amount due": "$6.00", "starting balance": "-$5.00",
+		"ending balance": "-$2.00", "applied balance": "-$3.00", "discount": "$2.00", "tax": "$2.50",
+	}
+	for name, amount := range want {
+		if amounts[name] != amount {
+			t.Errorf("the %s is %s, want %s", name, amounts[name], amount)
+		}
+	}
+	if invoice.RawRealTotal() != 1100 || invoice.RawAmountDue() != 600 || invoice.RawAmountPaid() != 500 ||
+		invoice.RawStartingBalance() != -500 || invoice.RawEndingBalance() != -200 || invoice.RawAppliedBalance() != -300 || invoice.RawDiscount() != 200 {
+		t.Fatal("a raw amount is wrong")
+	}
+	if !invoice.HasStartingBalance() || !invoice.HasAppliedBalance() || !invoice.HasDiscount() || len(invoice.Discounts()) != 1 {
+		t.Fatal("the invoice's balance or discount went unnoticed")
+	}
+	if !invoice.ReverseChargeApplies() || invoice.IsTaxExempt() || invoice.IsNotTaxExempt() {
+		t.Fatal("the reverse charge went unnoticed")
+	}
+	if invoice.ConfirmationSecret() != "in_secret" || !strings.HasPrefix(invoice.HostedInvoiceURL(), "https://") || !strings.HasSuffix(invoice.InvoicePDF(), "/pdf") {
+		t.Fatal("the invoice's links are wrong")
+	}
+
+	taxes := invoice.Taxes()
+	if len(taxes) != 2 || taxes[0].RawAmount() != 210 || taxes[0].Amount() != "$2.10" || taxes[0].Currency() != "usd" {
+		t.Fatalf("the taxes are %+v", taxes)
+	}
+	if !taxes[0].IsInclusive() || taxes[0].TaxRate().ID != "txr_vat" || taxes[1].IsInclusive() || taxes[1].TaxRate() != nil {
+		t.Fatal("the tax rates are wrong")
+	}
+
+	encoded := string(must[[]byte](t)(json.Marshal(invoice)))
+	if !strings.Contains(encoded, `"number":"INV-0001"`) || invoice.AsStripeInvoice().Customer.ID != *user.StripeID {
+		t.Fatalf("the invoice encodes as %s", encoded)
+	}
+
+	// An invoice with nothing to say about tax or a due date says so.
+	fake.Update("invoice", invoice.ID(), map[string]any{"customer_tax_exempt": nil, "due_date": nil, "confirmation_secret": nil})
+	check(t, invoice.Refresh(ctx))
+	if invoice.DueDate() != nil || invoice.IsNotTaxExempt() || invoice.ConfirmationSecret() != "" {
+		t.Fatal("missing details were made up")
+	}
+}
+
+func TestInvoicesThatAreSentRatherThanCharged(t *testing.T) {
+	client, fake := newApp(t)
+	user := customer(t, client)
+	billable := cashier.For(user)
+	ctx := client.Context()
+	must[*stripe.InvoiceItem](t)(billable.Tab(ctx, "Consulting", 5000, nil))
+
+	invoice := must[*cashier.Invoice](t)(billable.Invoice(ctx, &stripe.InvoiceCreateParams{
+		CollectionMethod: stripe.String("send_invoice"), DaysUntilDue: stripe.Int64(14),
+	}, nil))
+
+	if !invoice.SendsInvoice() || invoice.ChargesAutomatically() || !invoice.IsOpen() {
+		t.Fatalf("the invoice is %s, collected by %s", invoice.AsStripeInvoice().Status, invoice.AsStripeInvoice().CollectionMethod)
+	}
+	fake.LastRequest(t, "POST", "/v1/invoices/"+invoice.ID()+"/send")
+
+	check(t, invoice.MarkUncollectible(ctx, nil))
+	if !invoice.IsUncollectible() {
+		t.Fatalf("the invoice is %s", invoice.AsStripeInvoice().Status)
+	}
+}
+
+func TestDeletingADraftInvoice(t *testing.T) {
+	client, _ := newApp(t)
+	user := customer(t, client)
+	billable := cashier.For(user)
+	ctx := client.Context()
+	must[*stripe.InvoiceItem](t)(billable.Tab(ctx, "Fee", 100, nil))
+	draft := must[*cashier.Invoice](t)(billable.CreateInvoice(ctx, &stripe.InvoiceCreateParams{PendingInvoiceItemsBehavior: stripe.String("include")}))
+
+	check(t, draft.Delete(ctx))
+
+	if !draft.AsStripeInvoice().Deleted {
+		t.Fatal("the invoice wasn't deleted")
+	}
+	if found := must[*cashier.Invoice](t)(billable.FindInvoice(ctx, draft.ID())); found != nil {
+		t.Fatal("the deleted invoice was found")
+	}
+	// The tab is billed on the next invoice instead.
+	if next := must[*cashier.Invoice](t)(billable.CreateInvoice(ctx, &stripe.InvoiceCreateParams{PendingInvoiceItemsBehavior: stripe.String("include")})); next.RawTotal() != 100 {
+		t.Fatalf("the next invoice totals %d", next.RawTotal())
 	}
 }

@@ -1,6 +1,7 @@
 package cashier_test
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -124,6 +125,13 @@ func TestBalances(t *testing.T) {
 	transactions := must[[]*cashier.CustomerBalanceTransaction](t)(billable.BalanceTransactions(ctx, 0, nil))
 	if len(transactions) != 2 || transactions[0].RawEndingBalance() != -300 {
 		t.Fatalf("got %d transactions", len(transactions))
+	}
+	latest := transactions[0]
+	if latest.EndingBalance() != "-$3.00" || latest.Type() != "adjustment" || latest.AsStripeCustomerBalanceTransaction().ID == "" {
+		t.Fatalf("the latest transaction is %s, %s", latest.EndingBalance(), latest.Type())
+	}
+	if encoded := string(must[[]byte](t)(json.Marshal(latest))); !strings.Contains(encoded, `"ending_balance":-300`) {
+		t.Fatalf("the transaction encodes as %s", encoded)
 	}
 }
 
