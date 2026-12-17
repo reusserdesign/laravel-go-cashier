@@ -33,6 +33,8 @@ const (
 // methods that change the subscription change it in Stripe, then save what
 // Stripe answered.
 type Subscription struct {
+	model.Model
+
 	ID     int64 `json:"id"`
 	UserID int64 `json:"user_id"`
 	// Type tells a user's subscriptions apart, such as default.
@@ -83,9 +85,10 @@ var ErrMultiplePrices = errors.New("cashier: this method requires a price argume
 // canceled and still running.
 var ErrNotOnGracePeriod = errors.New("cashier: unable to resume subscription that is not within grace period")
 
-// items returns the subscription's items, loading them on first use.
+// items returns the subscription's items, loading them on first use. A
+// subscription whose items were loaded but matched none keeps them empty.
 func (s *Subscription) items(ctx context.Context) ([]SubscriptionItem, error) {
-	if s.Items == nil {
+	if !s.RelationLoaded("items") {
 		if err := model.Load(ctx, s, "items"); err != nil {
 			return nil, err
 		}
@@ -94,12 +97,9 @@ func (s *Subscription) items(ctx context.Context) ([]SubscriptionItem, error) {
 	return s.Items, nil
 }
 
-// reloadItems forgets the loaded items, after a change to them.
+// reloadItems queries the items again, after a change to them.
 func (s *Subscription) reloadItems(ctx context.Context) error {
-	s.Items = nil
-	_, err := s.items(ctx)
-
-	return err
+	return model.Load(ctx, s, "items")
 }
 
 // HasMultiplePrices reports whether the subscription has more than one price.
@@ -468,12 +468,15 @@ func (s *Subscription) changeItemQuantity(ctx context.Context, price string, cha
 }
 
 // refresh reloads the subscription and its items from the database.
+// model.Refresh queries loaded items again, so only unloaded ones need a
+// query of their own.
 func (s *Subscription) refresh(ctx context.Context) error {
 	if err := model.Refresh(ctx, s); err != nil {
 		return err
 	}
+	_, err := s.items(ctx)
 
-	return s.reloadItems(ctx)
+	return err
 }
 
 func quantityOf(quantity *int64) int64 {
