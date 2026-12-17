@@ -453,6 +453,8 @@ func (f *Fake) route(method string, path []string, form map[string]any) (any, *a
 		return f.previewInvoice(form)
 	case n == 3 && path[1] == "invoices" && method == http.MethodGet:
 		return f.find("invoice", path[2])
+	case n == 3 && path[1] == "invoices" && method == http.MethodDelete:
+		return f.deleteInvoice(path[2])
 	case n == 4 && path[1] == "invoices" && path[3] == "lines":
 		return f.invoiceLines(path[2])
 	case n == 4 && path[1] == "invoices":

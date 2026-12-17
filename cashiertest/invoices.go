@@ -197,6 +197,26 @@ func (f *Fake) invoiceAction(id, action string) (any, *apiError) {
 	return f.renderInvoice(invoice), nil
 }
 
+// deleteInvoice deletes a draft invoice, freeing its items for the next
+// invoice. Stripe deletes only drafts.
+func (f *Fake) deleteInvoice(id string) (any, *apiError) {
+	invoice, err := f.find("invoice", id)
+	if err != nil {
+		return nil, err
+	}
+	if invoice["status"] != "draft" {
+		return nil, invalid("You can only delete draft invoices.")
+	}
+	for _, item := range f.objects["invoiceitem"] {
+		if item["invoice"] == id {
+			item["invoice"] = nil
+		}
+	}
+	delete(f.objects["invoice"], id)
+
+	return map[string]any{"id": id, "object": "invoice", "deleted": true}, nil
+}
+
 func (f *Fake) previewInvoice(form map[string]any) (any, *apiError) {
 	customerID := str(form, "customer")
 	if _, err := f.find("customer", customerID); err != nil {

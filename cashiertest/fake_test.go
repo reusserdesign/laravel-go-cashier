@@ -748,6 +748,24 @@ func TestInvoiceActions(t *testing.T) {
 		t.Fatalf("got code %s", stripeErr.Code)
 	}
 
+	// Only drafts are deleted, and their items wait for the next invoice.
+	_, err = client.V1Invoices.Delete(ctx, open.ID, nil)
+	stripeError(t, err, http.StatusBadRequest)
+	deletable := draft("")
+	if deleted := must[*stripe.Invoice](t)(client.V1Invoices.Delete(ctx, deletable.ID, nil)); !deleted.Deleted {
+		t.Fatal("the draft wasn't deleted")
+	}
+	_, err = client.V1Invoices.Retrieve(ctx, deletable.ID, nil)
+	stripeError(t, err, http.StatusNotFound)
+	_, err = client.V1Invoices.Delete(ctx, deletable.ID, nil)
+	stripeError(t, err, http.StatusNotFound)
+	next := must[*stripe.Invoice](t)(client.V1Invoices.Create(ctx, &stripe.InvoiceCreateParams{
+		Customer: stripe.String(deletable.Customer.ID), PendingInvoiceItemsBehavior: stripe.String("include"),
+	}))
+	if next.Total != 400 {
+		t.Fatalf("the next invoice totals %d", next.Total)
+	}
+
 	_, err = client.V1Invoices.AttachPayment(ctx, open.ID, nil)
 	stripeError(t, err, http.StatusNotFound)
 	_, err = client.V1Invoices.Pay(ctx, "in_missing", nil)
