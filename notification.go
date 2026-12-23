@@ -2,6 +2,7 @@ package cashier
 
 import (
 	"bytes"
+	"context"
 	"html/template"
 
 	"go.laravel.com/mail"
@@ -32,7 +33,7 @@ var confirmPaymentMail = template.Must(template.New("confirm-payment").Parse(`<!
 `))
 
 // Messages is the email.
-func (n ConfirmPayment[U]) Messages(*U) (notification.Messages, error) {
+func (n ConfirmPayment[U]) Messages(context.Context, *U) (notification.Messages, error) {
 	var html bytes.Buffer
 	if err := confirmPaymentMail.Execute(&html, n); err != nil {
 		return notification.Messages{}, err
